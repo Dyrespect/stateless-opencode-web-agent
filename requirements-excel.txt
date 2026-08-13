@@ -1,0 +1,2 @@
+# 仅 Excel 队列模式需要；SQLite 模式不需要第三方依赖。
+openpyxl>=3.1.0
