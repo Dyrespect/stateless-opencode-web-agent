@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Run one stateless web-enabled task with OpenCode Go and Exa MCP.
+"""Run one stateless web-enabled task with an OpenAI-compatible model and Exa MCP.
 
 The process is deliberately small:
-  1. Read an OpenCode Go key from OPENCODE_GO_API_KEY or existing OpenCode auth.
+  1. Read a model key from MODEL_API_KEY, OPENCODE_GO_API_KEY, or existing OpenCode auth.
   2. Give the model direct-fetch plus Exa search/fetch tool definitions.
   3. Let the model decide whether to call those tools in a ReAct loop.
   4. Persist only the final JSON object requested by the task prompt.
@@ -375,16 +375,17 @@ def direct_fetch_url(arguments: dict[str, Any], timeout_seconds: int) -> dict[st
     }
 
 
-def load_opencode_go_key() -> str:
-    """Use an explicit environment variable or the existing OpenCode Go login.
+def load_model_api_key() -> str:
+    """Use an explicit model key or fall back to the existing OpenCode Go login.
 
     Reading the existing auth file is credential lookup only. It does not
     launch the OpenCode CLI or write an OpenCode session.
     """
 
-    key = os.environ.get("OPENCODE_GO_API_KEY", "").strip()
-    if key:
-        return key
+    for variable in ("MODEL_API_KEY", "OPENCODE_GO_API_KEY"):
+        key = os.environ.get(variable, "").strip()
+        if key:
+            return key
 
     auth_path = Path.home() / ".local" / "share" / "opencode" / "auth.json"
     try:
@@ -392,10 +393,11 @@ def load_opencode_go_key() -> str:
         key = str(auth["opencode-go"]["key"]).strip()
     except (FileNotFoundError, KeyError, TypeError, json.JSONDecodeError) as exc:
         raise AgentError(
-            "未找到 OpenCode Go 凭据。请先登录 OpenCode Go，或设置 OPENCODE_GO_API_KEY。"
+            "未找到模型凭据。请设置 MODEL_API_KEY / OPENCODE_GO_API_KEY，"
+            "或先登录 OpenCode Go。"
         ) from exc
     if not key:
-        raise AgentError("OpenCode Go 凭据为空。")
+        raise AgentError("模型 API 凭据为空。")
     return key
 
 
@@ -539,11 +541,11 @@ def call_model(
             value = json.loads(response.read().decode("utf-8"))
     except HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")[:1000]
-        raise AgentError(f"OpenCode Go HTTP {exc.code}: {detail}") from exc
+        raise AgentError(f"模型 API HTTP {exc.code}: {detail}") from exc
     except URLError as exc:
-        raise AgentError(f"OpenCode Go 网络错误：{exc.reason}") from exc
+        raise AgentError(f"模型 API 网络错误：{exc.reason}") from exc
     if not isinstance(value, dict):
-        raise AgentError("OpenCode Go 响应不是 JSON 对象。")
+        raise AgentError("模型 API 响应不是 JSON 对象。")
     return value
 
 
@@ -744,7 +746,7 @@ def run_task(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="无状态 OpenCode Go + Exa 网页 Agent")
+    parser = argparse.ArgumentParser(description="无状态 OpenAI-compatible + Exa 网页 Agent")
     parser.add_argument(
         "--prompt-file",
         type=Path,
@@ -794,7 +796,7 @@ def main() -> int:
         final_json = run_task(
             system_prompt,
             user_prompt,
-            api_key=load_opencode_go_key(),
+            api_key=load_model_api_key(),
             endpoint=args.endpoint,
             model=args.model,
             max_tool_rounds=args.max_tool_rounds,

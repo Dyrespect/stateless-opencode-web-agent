@@ -1,6 +1,6 @@
 # Stateless OpenCode Web Agent
 
-一个面向批量、独立、结构化任务的轻量 Python Agent：直接调用 OpenCode Go 模型 API，按需使用本地网页直抓和 Exa Hosted MCP，最终只保留 JSON 结果。
+一个面向批量、独立、结构化任务的轻量 Python Agent：直接调用 OpenAI-compatible 模型 API，按需使用本地网页直抓和 Exa Hosted MCP，最终只保留 JSON 结果。默认配置使用 OpenCode Go，但 endpoint、model 和 API key 都可以替换。
 
 它不启动 OpenCode CLI，不创建 OpenCode session，不把 ReAct 中间过程写入 `opencode.db`。适合文献初筛、官网字段核验、结构化资料补全等“同一种判断重复执行很多次”的任务。
 
@@ -26,7 +26,7 @@
                     + 当前行生成的 User Prompt
                                   |
                                   v
-                      OpenCode Go 模型 API
+                      OpenAI-compatible 模型 API
                                   |
                          function calling / ReAct
                          /                        \
@@ -74,7 +74,7 @@ messages = [
 - `web_search_exa`：没有已知 URL或确实需要发现其他来源时搜索。
 - `web_fetch_exa`：直抓失败、内容不足，或需要提取 Exa 搜索结果时使用。
 
-Exa 客户端是懒加载的。纯直抓任务不会初始化 Exa。代码没有共享 Exa 锁或固定并发上限；若 Exa 返回 HTTP `429`，当前记录写为 `error`，是否重跑由上层任务安排。
+Exa 客户端是懒加载的。纯直抓任务不会初始化 Exa。代码没有共享 Exa 锁或固定并发上限；若 Exa 返回 HTTP `429`，当前尝试会进入有限次重试，全部失败后该记录才写为 `error`。
 
 ### SQLite 并发使用 WAL
 
@@ -109,15 +109,15 @@ BEGIN IMMEDIATE
 |---|---|
 | `run_agent.py` | 单条无状态 ReAct 运行器，仅依赖 Python 标准库 |
 | `run_queue.py` | SQLite / Excel 队列、断点续跑及多 Worker 入口 |
-| `examples/` | 通用 Prompt、上下文包、SQL 和队列配置示例 |
+| `examples/` | 通用 Prompt、输出 Schema、SQL 和队列配置示例 |
 | `tests/test_queue.py` | 不消耗模型或 Exa 额度的本地测试 |
 | `requirements-excel.txt` | Excel 模式的可选依赖 |
 
 ## 前提
 
 1. Python 3.10+。
-2. 有可用的 OpenCode Go 凭据。
-3. 网络能访问 OpenCode Go；需要 Exa 时还要能访问 `https://mcp.exa.ai`。
+2. 有可用的 OpenAI-compatible 模型 API 凭据。
+3. 网络能访问所配置的模型 endpoint；需要 Exa 时还要能访问 `https://mcp.exa.ai`。
 
 SQLite 和单条模式只使用 Python 标准库。Excel 模式额外安装：
 
@@ -127,13 +127,19 @@ python3 -m pip install -r requirements-excel.txt
 
 ## 凭据
 
-推荐使用环境变量：
+通用方式使用：
+
+```bash
+export MODEL_API_KEY='your-model-api-key'
+```
+
+默认 OpenCode Go 配置也兼容：
 
 ```bash
 export OPENCODE_GO_API_KEY='your-opencode-go-key'
 ```
 
-若没有设置，脚本会只读现有 OpenCode 登录文件：
+两者都没有设置时，脚本会只读现有 OpenCode 登录文件：
 
 ```text
 ~/.local/share/opencode/auth.json
@@ -202,6 +208,7 @@ my_task/
 cp examples/sqlite_queue.example.json my_task/queue.json
 cp examples/system_prompt.md my_task/system_prompt.md
 cp examples/user_template.md my_task/user_template.md
+cp examples/output_schema.json my_task/output_schema.json
 mkdir -p my_task/context
 cp examples/context/*.md my_task/context/
 ```
@@ -230,7 +237,7 @@ python3 run_queue.py --config my_task/queue.json --workers 10
 
 ## 换一个任务时要改什么
 
-底层 Python 通常不需要改。每个新任务单独设计三部分。
+底层 Python 通常不需要改。每个新任务单独设计四部分。
 
 ### 1. 固定 System Prompt / 上下文包
 
@@ -287,7 +294,27 @@ python3 run_queue.py --config my_task/queue.json --workers 10
 
 模板中的字段必须列在 `source.input_columns` 或 `key_columns` 中。模型只看到当前行，不会得到任意 SQL 权限。
 
-### 3. 该任务自己的 SQLite 配置
+### 3. 最终输出 Schema
+
+Schema 是判断输出好坏的机器边界。示例使用不依赖第三方包的常用子集：
+
+- `type`：`object`、`array`、`string`、`number`、`integer`、`boolean`、`null`
+- `required`、`properties`、`additionalProperties`
+- `enum`、`items`、`minItems`、`maxItems`、`minLength`、`maxLength`
+
+在队列配置中引用：
+
+```json
+"result": {
+  "schema_file": "output_schema.json",
+  "json_column": "agent_result_json",
+  "field_mapping": {"decision": "agent_decision"}
+}
+```
+
+Schema 只校验任务业务字段；运行器追加的 `_agent_meta` 不要求写进业务 Schema。若不配置 `schema_file`，仍会要求模型最终输出为 JSON object，但不会继续校验业务字段。
+
+### 4. 该任务自己的 SQLite 配置
 
 它决定“从哪里读、筛选哪些行、写回哪里”：
 
@@ -337,7 +364,19 @@ pending → running → done
 - 每条完成后立即写回，不等整个批次结束。
 - `done` 不会再次处理。
 - 普通失败写入 `error` 和错误信息。
+- 每条默认最多尝试 2 次；非法 JSON、Schema 不合格、缺少映射字段或调用异常都会直接重试，最后一次仍失败才写入 `error`。
 - 进程被强制终止时，正在处理的行可能停在 `running`。
+
+可按任务调整或关闭自动重试：
+
+```json
+"execution": {
+  "max_records": 0,
+  "max_attempts_per_record": 2
+}
+```
+
+`max_attempts_per_record: 1` 表示不自动重试。
 
 确认没有旧 Worker 仍在运行后，可用单 Worker 恢复 `running`：
 
@@ -406,7 +445,7 @@ python3 -m py_compile run_agent.py run_queue.py tests/test_queue.py
 python3 -m unittest discover -s tests -v
 ```
 
-当前测试覆盖：SQLite 领取/完成/失败/恢复、WAL 多连接领取、全局 Worker 配额、Excel 单行写回、Prompt 字段注入、多文件上下文包、直抓/Exa 懒加载、Exa `429` 上抛及结果字段保护。
+当前测试覆盖：SQLite 领取/完成/失败/恢复、WAL 多连接领取、全局 Worker 配额、Excel 单行写回、Prompt 字段注入、多文件上下文包、Schema 校验与重试、直抓/Exa 懒加载、Exa `429` 上抛及结果字段保护。
 
 ## License
 

@@ -21,9 +21,9 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
-from run_agent import AgentError, load_opencode_go_key, read_system_prompt_files, run_task
+from run_agent import AgentError, load_model_api_key, read_system_prompt_files, run_task
 
 
 class QueueError(RuntimeError):
@@ -121,6 +121,108 @@ def get_json_path(value: dict[str, Any], path: str) -> Any:
             raise QueueError(f"模型最终 JSON 缺少映射字段：{path}")
         current = current[part]
     return current
+
+
+def validate_json_schema(value: Any, schema: dict[str, Any], path: str = "$") -> None:
+    """Validate the small JSON Schema subset used by repetitive extraction tasks."""
+
+    schema_type = schema.get("type")
+    type_checks = {
+        "object": lambda item: isinstance(item, dict),
+        "array": lambda item: isinstance(item, list),
+        "string": lambda item: isinstance(item, str),
+        "number": lambda item: isinstance(item, (int, float)) and not isinstance(item, bool),
+        "integer": lambda item: isinstance(item, int) and not isinstance(item, bool),
+        "boolean": lambda item: isinstance(item, bool),
+        "null": lambda item: item is None,
+    }
+    if schema_type is not None:
+        if schema_type not in type_checks:
+            raise QueueError(f"输出 Schema {path}.type 暂不支持：{schema_type!r}")
+        if not type_checks[schema_type](value):
+            raise QueueError(f"模型输出 {path} 应为 {schema_type}。")
+
+    if "enum" in schema:
+        choices = schema["enum"]
+        if not isinstance(choices, list) or not choices:
+            raise QueueError(f"输出 Schema {path}.enum 必须是非空数组。")
+        if value not in choices:
+            raise QueueError(f"模型输出 {path} 不在允许值 {choices!r} 中。")
+
+    if isinstance(value, dict):
+        properties = schema.get("properties", {})
+        required = schema.get("required", [])
+        if not isinstance(properties, dict):
+            raise QueueError(f"输出 Schema {path}.properties 必须是 object。")
+        if not isinstance(required, list) or any(not isinstance(item, str) for item in required):
+            raise QueueError(f"输出 Schema {path}.required 必须是字符串数组。")
+        missing = [name for name in required if name not in value]
+        if missing:
+            raise QueueError(f"模型输出 {path} 缺少必填字段：{missing}")
+        if schema.get("additionalProperties") is False:
+            unexpected = sorted(set(value) - set(properties))
+            if unexpected:
+                raise QueueError(f"模型输出 {path} 含未声明字段：{unexpected}")
+        for name, child_schema in properties.items():
+            if name not in value:
+                continue
+            if not isinstance(child_schema, dict):
+                raise QueueError(f"输出 Schema {path}.{name} 必须是 object。")
+            validate_json_schema(value[name], child_schema, f"{path}.{name}")
+
+    if isinstance(value, list):
+        items = schema.get("items")
+        if items is not None:
+            if not isinstance(items, dict):
+                raise QueueError(f"输出 Schema {path}.items 必须是 object。")
+            for index, item in enumerate(value):
+                validate_json_schema(item, items, f"{path}[{index}]")
+        minimum = schema.get("minItems")
+        maximum = schema.get("maxItems")
+        if minimum is not None:
+            if not isinstance(minimum, int) or minimum < 0:
+                raise QueueError(f"输出 Schema {path}.minItems 必须是非负整数。")
+            if len(value) < minimum:
+                raise QueueError(f"模型输出 {path} 应包含至少 {minimum} 项。")
+        if maximum is not None:
+            if not isinstance(maximum, int) or maximum < 0:
+                raise QueueError(f"输出 Schema {path}.maxItems 必须是非负整数。")
+            if len(value) > maximum:
+                raise QueueError(f"模型输出 {path} 应包含至多 {maximum} 项。")
+
+    if isinstance(value, str):
+        minimum = schema.get("minLength")
+        maximum = schema.get("maxLength")
+        if minimum is not None:
+            if not isinstance(minimum, int) or minimum < 0:
+                raise QueueError(f"输出 Schema {path}.minLength 必须是非负整数。")
+            if len(value) < minimum:
+                raise QueueError(f"模型输出 {path} 长度应至少为 {minimum}。")
+        if maximum is not None:
+            if not isinstance(maximum, int) or maximum < 0:
+                raise QueueError(f"输出 Schema {path}.maxLength 必须是非负整数。")
+            if len(value) > maximum:
+                raise QueueError(f"模型输出 {path} 长度应至多为 {maximum}。")
+
+
+def load_output_schema(config: dict[str, Any], config_path: Path) -> dict[str, Any] | None:
+    result = required_object(config, "result")
+    configured_path = optional_string(result, "schema_file")
+    if configured_path is None:
+        return None
+    return load_json_object(resolve_config_path(config_path, configured_path))
+
+
+def validate_task_output(final_json: dict[str, Any], schema: dict[str, Any] | None) -> None:
+    if schema is None:
+        return
+    task_output = {key: value for key, value in final_json.items() if key != "_agent_meta"}
+    validate_json_schema(task_output, schema)
+
+
+def validate_result_mapping(final_json: dict[str, Any], result: ResultSettings) -> None:
+    for json_path in result.field_mapping:
+        get_json_path(final_json, json_path)
 
 
 def parse_order_by(source: dict[str, Any], default_column: str) -> list[tuple[str, str]]:
@@ -792,6 +894,46 @@ def config_max_records(config: dict[str, Any]) -> int:
     return value
 
 
+def config_max_attempts(config: dict[str, Any]) -> int:
+    execution = config.get("execution", {})
+    if not isinstance(execution, dict):
+        raise QueueError("execution 必须是 object。")
+    value = int(execution.get("max_attempts_per_record", 2))
+    if not 1 <= value <= 10:
+        raise QueueError("execution.max_attempts_per_record 必须在 1 到 10 之间。")
+    return value
+
+
+def retry_prompt(user_prompt: str, attempt: int, error: Exception) -> str:
+    if attempt == 1:
+        return user_prompt
+    return (
+        f"{user_prompt}\n\n"
+        "[Retry instruction]\n"
+        f"The previous attempt failed validation or execution: {type(error).__name__}: {error}\n"
+        "Redo this record independently. Follow the JSON output contract exactly."
+    )
+
+
+def run_with_retries(
+    user_prompt: str,
+    max_attempts: int,
+    operation: Callable[[str], dict[str, Any]],
+    on_retry: Callable[[int, Exception], None] | None = None,
+) -> dict[str, Any]:
+    previous_error: Exception = QueueError("no previous attempt")
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return operation(retry_prompt(user_prompt, attempt, previous_error))
+        except Exception as exc:
+            previous_error = exc
+            if attempt == max_attempts:
+                raise
+            if on_retry is not None:
+                on_retry(attempt + 1, exc)
+    raise AssertionError("unreachable")
+
+
 def short_key(record: QueueRecord) -> str:
     return json.dumps(record.key, ensure_ascii=False, default=str)
 
@@ -877,6 +1019,7 @@ def main() -> int:
         config = load_json_object(config_path)
         queue = parse_queue_settings(config)
         result = parse_result_settings(config)
+        output_schema = load_output_schema(config, config_path)
         source = required_object(config, "source")
         validate_column_roles(source, queue, result)
         system_paths, user_template_path = prompt_paths(config, config_path)
@@ -895,6 +1038,7 @@ def main() -> int:
             reasoning_effort,
         ) = agent_options(config)
         maximum = args.max_records if args.max_records is not None else config_max_records(config)
+        max_attempts = config_max_attempts(config)
         run_id = f"queue_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:8]}"
         store = build_store(
             config,
@@ -930,7 +1074,7 @@ def main() -> int:
                 workers=args.workers,
                 maximum=maximum,
             )
-        api_key = load_opencode_go_key()
+        api_key = load_model_api_key()
         completed = 0
         failed = 0
         processed = 0
@@ -942,16 +1086,35 @@ def main() -> int:
             print(f"[{processed}] running key={short_key(record)}", flush=True)
             try:
                 user_prompt = render_user_prompt(user_template, record.values)
-                final_json = run_task(
-                    system_prompt,
+                def execute_attempt(prompt: str) -> dict[str, Any]:
+                    output = run_task(
+                        system_prompt,
+                        prompt,
+                        api_key=api_key,
+                        endpoint=endpoint,
+                        model=model,
+                        max_tool_rounds=max_tool_rounds,
+                        timeout_seconds=timeout_seconds,
+                        max_output_tokens=max_output_tokens,
+                        reasoning_effort=reasoning_effort,
+                    )
+                    validate_task_output(output, output_schema)
+                    validate_result_mapping(output, result)
+                    return output
+
+                def report_retry(attempt: int, exc: Exception) -> None:
+                    print(
+                        f"[{processed}] retry key={short_key(record)} "
+                        f"attempt={attempt}/{max_attempts} after={type(exc).__name__}: {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
+                final_json = run_with_retries(
                     user_prompt,
-                    api_key=api_key,
-                    endpoint=endpoint,
-                    model=model,
-                    max_tool_rounds=max_tool_rounds,
-                    timeout_seconds=timeout_seconds,
-                    max_output_tokens=max_output_tokens,
-                    reasoning_effort=reasoning_effort,
+                    max_attempts,
+                    execute_attempt,
+                    report_retry,
                 )
                 store.complete(record, final_json)
                 completed += 1

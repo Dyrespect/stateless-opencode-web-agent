@@ -26,7 +26,10 @@ from run_queue import (  # noqa: E402
     ResultSettings,
     SqliteQueueStore,
     render_user_prompt,
+    run_with_retries,
     split_worker_quotas,
+    validate_result_mapping,
+    validate_task_output,
     validate_column_roles,
 )
 
@@ -280,6 +283,40 @@ class PromptTests(unittest.TestCase):
                 QUEUE,
                 unsafe_result,
             )
+
+    def test_schema_failure_retries_with_error_context(self) -> None:
+        schema = {
+            "type": "object",
+            "required": ["decision"],
+            "properties": {"decision": {"type": "string", "enum": ["keep", "drop"]}},
+            "additionalProperties": False,
+        }
+        prompts: list[str] = []
+
+        def operation(prompt: str) -> dict[str, object]:
+            prompts.append(prompt)
+            output = {"decision": "maybe"} if len(prompts) == 1 else {"decision": "keep"}
+            validate_task_output(output, schema)
+            return output
+
+        result = run_with_retries("record=1", 2, operation)
+
+        self.assertEqual(result, {"decision": "keep"})
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("previous attempt failed", prompts[1])
+
+    def test_schema_ignores_agent_metadata(self) -> None:
+        schema = {
+            "type": "object",
+            "required": ["decision"],
+            "properties": {"decision": {"type": "string"}},
+            "additionalProperties": False,
+        }
+        validate_task_output({"decision": "keep", "_agent_meta": {"model_turns": 1}}, schema)
+
+    def test_missing_result_mapping_is_rejected_before_persistence(self) -> None:
+        with self.assertRaisesRegex(QueueError, "confidence"):
+            validate_result_mapping({"decision": "keep"}, RESULT)
 
 
 class StatelessToolRoutingTests(unittest.TestCase):

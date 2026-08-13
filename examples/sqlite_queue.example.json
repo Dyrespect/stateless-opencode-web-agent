@@ -32,6 +32,7 @@
     "completed_at_column": "agent_completed_at"
   },
   "result": {
+    "schema_file": "output_schema.json",
     "json_column": "agent_result_json",
     "field_mapping": {
       "decision": "agent_decision",
@@ -54,6 +55,7 @@
     "timeout_seconds": 90
   },
   "execution": {
-    "max_records": 0
+    "max_records": 0,
+    "max_attempts_per_record": 2
   }
 }
