@@ -17,6 +17,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -429,7 +430,16 @@ class SqliteQueueStore:
         self.conn.execute(f"PRAGMA busy_timeout = {self.busy_timeout_ms}")
         current_mode = str(self.conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
         if not self.dry_run and current_mode != "wal":
-            current_mode = str(self.conn.execute("PRAGMA journal_mode = WAL").fetchone()[0]).lower()
+            for attempt in range(5):
+                try:
+                    current_mode = str(
+                        self.conn.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+                    ).lower()
+                    break
+                except sqlite3.OperationalError as exc:
+                    if "locked" not in str(exc).lower() or attempt == 4:
+                        raise
+                    time.sleep(0.05 * (attempt + 1))
         if not self.dry_run and current_mode != "wal":
             self.conn.close()
             raise QueueError(f"SQLite 无法启用 WAL，当前 journal_mode={current_mode!r}。")
@@ -865,7 +875,7 @@ def prompt_paths(config: dict[str, Any], config_path: Path) -> tuple[list[Path],
     return system_paths, user_path
 
 
-def agent_options(config: dict[str, Any]) -> tuple[str, str, int, int, int, str]:
+def agent_options(config: dict[str, Any]) -> tuple[str, str, int, int, int, str | None]:
     agent = config.get("agent", {})
     if not isinstance(agent, dict):
         raise QueueError("agent 必须是 object。")
@@ -874,13 +884,14 @@ def agent_options(config: dict[str, Any]) -> tuple[str, str, int, int, int, str]
     max_tool_rounds = int(agent.get("max_tool_rounds", 8))
     timeout_seconds = int(agent.get("timeout_seconds", 90))
     max_output_tokens = int(agent.get("max_output_tokens", 8_000))
-    reasoning_effort = str(agent.get("reasoning_effort", "max"))
+    raw_reasoning_effort = agent.get("reasoning_effort", "max")
+    reasoning_effort = None if raw_reasoning_effort is None else str(raw_reasoning_effort)
     if max_tool_rounds < 0 or timeout_seconds < 1 or max_output_tokens < 1:
         raise QueueError(
             "agent.max_tool_rounds、agent.timeout_seconds 和 agent.max_output_tokens 必须有效。"
         )
-    if reasoning_effort not in {"low", "high", "max"}:
-        raise QueueError("agent.reasoning_effort 只能是 low、high 或 max。")
+    if reasoning_effort not in {None, "low", "high", "max"}:
+        raise QueueError("agent.reasoning_effort 只能是 null、low、high 或 max。")
     return model, endpoint, max_tool_rounds, timeout_seconds, max_output_tokens, reasoning_effort
 
 
@@ -997,7 +1008,7 @@ def run_worker_processes(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="按行读取、执行、写回的无状态 OpenCode 队列 Agent")
+    parser = argparse.ArgumentParser(description="按行读取、执行、写回的无状态模型队列 Agent")
     parser.add_argument("--config", type=Path, required=True, help="JSON 队列配置文件")
     parser.add_argument("--max-records", type=int, help="覆盖 execution.max_records；0 表示直到队列为空")
     parser.add_argument("--workers", type=int, default=1, help="SQLite 并行 Worker 进程数，默认 1")

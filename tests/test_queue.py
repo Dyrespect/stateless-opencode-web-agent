@@ -384,6 +384,29 @@ class StatelessToolRoutingTests(unittest.TestCase):
         self.assertEqual(result["_agent_meta"]["prompt_cache_miss_tokens"], 5)
         exa_client.assert_not_called()
 
+    @patch("run_agent.call_model")
+    def test_optional_reasoning_effort_is_omitted_for_compatible_apis(
+        self,
+        call_model: MagicMock,
+    ) -> None:
+        call_model.return_value = {
+            "choices": [{"message": {"role": "assistant", "content": '{"decision":"done"}'}}]
+        }
+
+        run_task(
+            "system",
+            "user",
+            api_key="test",
+            endpoint="https://model.example/v1/chat/completions",
+            model="compatible-model",
+            max_tool_rounds=0,
+            timeout_seconds=10,
+            reasoning_effort=None,
+        )
+
+        payload = call_model.call_args.args[2]
+        self.assertNotIn("reasoning_effort", payload)
+
     @patch("run_agent.ExaMcpClient")
     @patch("run_agent.call_model")
     def test_exa_is_initialized_only_after_model_requests_it(

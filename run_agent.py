@@ -604,7 +604,7 @@ def run_task(
     max_tool_rounds: int,
     timeout_seconds: int,
     max_output_tokens: int = 8_000,
-    reasoning_effort: str = "max",
+    reasoning_effort: str | None = "max",
 ) -> dict[str, Any]:
     """Run a bounded ReAct loop and return exactly one final JSON object."""
 
@@ -633,20 +633,17 @@ def run_task(
     try:
         for round_index in range(max_tool_rounds + 1):
             model_turns += 1
-            response = call_model(
-                api_key,
-                endpoint,
-                {
-                    "model": model,
-                    "messages": messages,
-                    "temperature": 0,
-                    "reasoning_effort": reasoning_effort,
-                    "tools": tools,
-                    "tool_choice": "auto",
-                    "max_tokens": max_output_tokens,
-                },
-                timeout_seconds,
-            )
+            payload: dict[str, Any] = {
+                "model": model,
+                "messages": messages,
+                "temperature": 0,
+                "tools": tools,
+                "tool_choice": "auto",
+                "max_tokens": max_output_tokens,
+            }
+            if reasoning_effort is not None:
+                payload["reasoning_effort"] = reasoning_effort
+            response = call_model(api_key, endpoint, payload, timeout_seconds)
             _add_usage_totals(usage_totals, response)
             message = _extract_message(response)
             tool_calls = message.get("tool_calls")
@@ -767,9 +764,9 @@ def main() -> int:
     parser.add_argument("--max-output-tokens", type=int, default=8000, help="单次模型响应 token 上限，默认 8000")
     parser.add_argument(
         "--reasoning-effort",
-        choices=("low", "high", "max"),
+        choices=("low", "high", "max", "none"),
         default="max",
-        help="模型推理强度，默认 max",
+        help="模型推理强度，默认 max；兼容接口不支持时用 none",
     )
     args = parser.parse_args()
 
@@ -802,7 +799,7 @@ def main() -> int:
             max_tool_rounds=args.max_tool_rounds,
             timeout_seconds=args.timeout_seconds,
             max_output_tokens=args.max_output_tokens,
-            reasoning_effort=args.reasoning_effort,
+            reasoning_effort=None if args.reasoning_effort == "none" else args.reasoning_effort,
         )
     except AgentError as exc:
         raise SystemExit(str(exc)) from exc

@@ -4,6 +4,8 @@
 
 它不启动 OpenCode CLI，不创建 OpenCode session，不把 ReAct 中间过程写入 `opencode.db`。适合文献初筛、官网字段核验、结构化资料补全等“同一种判断重复执行很多次”的任务。
 
+第一次使用请直接按 [从 clone 到第一次批跑](docs/QUICKSTART.md) 操作。换任务通常只改 Prompt、输出 Schema、字段映射和数据源，不改 Python。
+
 ## 为什么做这个工具
 
 交互式 CLI 很适合人机协作，但批量处理 1,000 条互不相关的记录时，长期会话和完整轨迹不是必需品：
