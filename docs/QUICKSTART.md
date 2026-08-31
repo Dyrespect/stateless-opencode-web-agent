@@ -16,8 +16,8 @@
 ## 1. clone 并检查环境
 
 ```bash
-git clone https://github.com/Dyrespect/stateless-opencode-web-agent.git
-cd stateless-opencode-web-agent
+git clone https://github.com/Dyrespect/stateless-ai-web-agent.git
+cd stateless-ai-web-agent
 python3 --version
 python3 -m unittest discover -s tests -v
 ```

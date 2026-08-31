@@ -1,8 +1,8 @@
-# Stateless OpenCode Web Agent
+# Stateless AI Web Agent
 
 一个面向批量、独立、结构化任务的轻量 Python Agent：直接调用任意 OpenAI-compatible 模型 API，按需使用本地网页直抓和 Exa Hosted MCP，最终只保留 JSON 结果。
 
-GitHub：[Dyrespect/stateless-opencode-web-agent](https://github.com/Dyrespect/stateless-opencode-web-agent)
+GitHub 项目地址：[Dyrespect/stateless-ai-web-agent](https://github.com/Dyrespect/stateless-ai-web-agent)
 
 它适合文献初筛、官网字段核验、结构化资料补全等“同一种判断重复执行很多次”的任务。
 
