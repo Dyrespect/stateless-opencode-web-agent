@@ -1,5 +1,7 @@
 # Stateless AI Web Agent
 
+制作：**戴敬力**
+
 一个面向批量、独立、结构化任务的轻量 Python Agent：直接调用任意 OpenAI-compatible 模型 API，按需使用本地网页直抓和 Exa Hosted MCP，最终只保留 JSON 结果。
 
 GitHub 项目地址：[Dyrespect/stateless-ai-web-agent](https://github.com/Dyrespect/stateless-ai-web-agent)
