@@ -56,24 +56,17 @@ tasks/my_task/
 
 ## 3. 配置模型
 
-默认 endpoint 和 model 是 OpenCode Go，只需设置：
+先向用户确认 API Token、Endpoint 和 Model。使用任意支持 Chat Completions 和 function calling 的 OpenAI-compatible 服务：
 
 ```bash
-export OPENCODE_GO_API_KEY='your-key'
-```
-
-也可以沿用本机已有的 OpenCode 登录，不必把 key 写进任务文件。
-
-使用其他支持 Chat Completions 和 function calling 的 OpenAI-compatible 服务时：
-
-```bash
-export MODEL_API_KEY='your-model-api-key'
+export MY_AI_TOKEN='your-api-token'
 ```
 
 然后改 `tasks/my_task/queue.json`：
 
 ```json
 "agent": {
+  "api_key_env": "MY_AI_TOKEN",
   "endpoint": "https://provider.example/v1/chat/completions",
   "model": "provider-model-name",
   "reasoning_effort": null,
@@ -84,6 +77,8 @@ export MODEL_API_KEY='your-model-api-key'
 ```
 
 若服务支持 `reasoning_effort`，可填 `low`、`high` 或 `max`；不支持就保持 `null`。
+
+`agent.network` 可填 `true` 或 `false`。省略时启动队列会询问是否允许联网，默认开启；也可以用命令行的 `--network` 或 `--offline` 覆盖。
 
 批量使用 Exa 搜索/抓取时建议设置自己的 key：
 

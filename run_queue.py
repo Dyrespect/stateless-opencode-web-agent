@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from run_agent import AgentError, load_model_api_key, read_system_prompt_files, run_task
+from run_agent import AgentError, confirm_network_access, load_api_key, read_system_prompt_files, run_task
 
 
 class QueueError(RuntimeError):
@@ -875,24 +875,39 @@ def prompt_paths(config: dict[str, Any], config_path: Path) -> tuple[list[Path],
     return system_paths, user_path
 
 
-def agent_options(config: dict[str, Any]) -> tuple[str, str, int, int, int, str | None]:
+def agent_options(config: dict[str, Any]) -> tuple[str, str, str, int, int, int, str | None, bool | None]:
     agent = config.get("agent", {})
     if not isinstance(agent, dict):
         raise QueueError("agent 必须是 object。")
-    model = str(agent.get("model", "deepseek-v4-flash"))
-    endpoint = str(agent.get("endpoint", "https://opencode.ai/zen/go/v1/chat/completions"))
+    model = str(agent.get("model", os.environ.get("AI_MODEL", ""))).strip()
+    endpoint = str(agent.get("endpoint", os.environ.get("AI_API_ENDPOINT", ""))).strip()
+    api_key_env = str(agent.get("api_key_env", "AI_API_KEY")).strip()
     max_tool_rounds = int(agent.get("max_tool_rounds", 8))
     timeout_seconds = int(agent.get("timeout_seconds", 90))
     max_output_tokens = int(agent.get("max_output_tokens", 8_000))
-    raw_reasoning_effort = agent.get("reasoning_effort", "max")
+    raw_reasoning_effort = agent.get("reasoning_effort")
     reasoning_effort = None if raw_reasoning_effort is None else str(raw_reasoning_effort)
+    network_setting = agent.get("network")
+    if network_setting is not None and not isinstance(network_setting, bool):
+        raise QueueError("agent.network 必须是 true、false 或省略。")
+    if not model or not endpoint or not api_key_env:
+        raise QueueError("agent.model、agent.endpoint 和 agent.api_key_env 必须提供，或通过环境变量提供。")
     if max_tool_rounds < 0 or timeout_seconds < 1 or max_output_tokens < 1:
         raise QueueError(
             "agent.max_tool_rounds、agent.timeout_seconds 和 agent.max_output_tokens 必须有效。"
         )
     if reasoning_effort not in {None, "low", "high", "max"}:
         raise QueueError("agent.reasoning_effort 只能是 null、low、high 或 max。")
-    return model, endpoint, max_tool_rounds, timeout_seconds, max_output_tokens, reasoning_effort
+    return (
+        model,
+        endpoint,
+        api_key_env,
+        max_tool_rounds,
+        timeout_seconds,
+        max_output_tokens,
+        reasoning_effort,
+        network_setting,
+    )
 
 
 def config_max_records(config: dict[str, Any]) -> int:
@@ -964,6 +979,7 @@ def run_worker_processes(
     config_path: Path,
     workers: int,
     maximum: int,
+    network_enabled: bool,
 ) -> int:
     """Launch isolated queue processes against the same WAL database."""
 
@@ -984,6 +1000,7 @@ def run_worker_processes(
             "1",
             "--max-records",
             str(quota),
+            "--network" if network_enabled else "--offline",
         ]
         processes.append(subprocess.Popen(command))
     try:
@@ -1019,6 +1036,9 @@ def main() -> int:
     )
     parser.add_argument("--dry-run", action="store_true", help="只校验配置并显示待处理数，不调用模型、不写记录")
     parser.add_argument("--stop-on-error", action="store_true", help="某一行失败后标为 error 并停止")
+    network_group = parser.add_mutually_exclusive_group()
+    network_group.add_argument("--network", action="store_true", help="启用联网检索和抓取")
+    network_group.add_argument("--offline", action="store_true", help="禁用所有联网工具")
     args = parser.parse_args()
     if args.max_records is not None and args.max_records < 0:
         raise SystemExit("--max-records 必须大于等于 0。")
@@ -1043,11 +1063,21 @@ def main() -> int:
         (
             model,
             endpoint,
+            api_key_env,
             max_tool_rounds,
             timeout_seconds,
             max_output_tokens,
             reasoning_effort,
+            configured_network,
         ) = agent_options(config)
+        if args.network:
+            network_enabled = True
+        elif args.offline:
+            network_enabled = False
+        elif configured_network is not None:
+            network_enabled = configured_network
+        else:
+            network_enabled = confirm_network_access(default=True)
         maximum = args.max_records if args.max_records is not None else config_max_records(config)
         max_attempts = config_max_attempts(config)
         run_id = f"queue_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:8]}"
@@ -1084,8 +1114,9 @@ def main() -> int:
                 config_path=config_path,
                 workers=args.workers,
                 maximum=maximum,
+                network_enabled=network_enabled,
             )
-        api_key = load_model_api_key()
+        api_key = load_api_key(api_key_env)
         completed = 0
         failed = 0
         processed = 0
@@ -1108,6 +1139,7 @@ def main() -> int:
                         timeout_seconds=timeout_seconds,
                         max_output_tokens=max_output_tokens,
                         reasoning_effort=reasoning_effort,
+                        network_enabled=network_enabled,
                     )
                     validate_task_output(output, output_schema)
                     validate_result_mapping(output, result)

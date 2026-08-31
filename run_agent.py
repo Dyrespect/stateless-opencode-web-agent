@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Run one stateless web-enabled task with an OpenAI-compatible model and Exa MCP.
+"""Run one stateless task with any OpenAI-compatible chat API.
 
 The process is deliberately small:
-  1. Read a model key from MODEL_API_KEY, OPENCODE_GO_API_KEY, or existing OpenCode auth.
-  2. Give the model direct-fetch plus Exa search/fetch tool definitions.
-  3. Let the model decide whether to call those tools in a ReAct loop.
+  1. Read an API key from the environment variable selected by the caller.
+  2. Ask whether this task may use network tools; interactive use defaults to yes.
+  3. Give the model web tools only when network access is enabled.
   4. Persist only the final JSON object requested by the task prompt.
 
-It does not start the OpenCode CLI and does not create an OpenCode session,
-agent trace, or opencode.db rows.
+The final JSON follows the task prompt; runtime metadata is kept separate from
+business fields by the queue layer.
 """
 
 from __future__ import annotations
@@ -30,11 +30,9 @@ from urllib.parse import urlencode, urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 
-DEFAULT_ENDPOINT = "https://opencode.ai/zen/go/v1/chat/completions"
-DEFAULT_MODEL = "deepseek-v4-flash"
 DEFAULT_MCP_BASE_URL = "https://mcp.exa.ai/mcp"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
-DEFAULT_USER_AGENT = "stateless-opencode-web-agent/1.0"
+DEFAULT_USER_AGENT = "stateless-api-agent/1.0"
 DEFAULT_DIRECT_FETCH_MAX_CHARACTERS = 20_000
 MAX_DIRECT_FETCH_BYTES = 2_000_000
 
@@ -375,30 +373,28 @@ def direct_fetch_url(arguments: dict[str, Any], timeout_seconds: int) -> dict[st
     }
 
 
-def load_model_api_key() -> str:
-    """Use an explicit model key or fall back to the existing OpenCode Go login.
+def load_api_key(env_name: str) -> str:
+    """Read the caller-selected API key without logging it."""
 
-    Reading the existing auth file is credential lookup only. It does not
-    launch the OpenCode CLI or write an OpenCode session.
-    """
-
-    for variable in ("MODEL_API_KEY", "OPENCODE_GO_API_KEY"):
-        key = os.environ.get(variable, "").strip()
-        if key:
-            return key
-
-    auth_path = Path.home() / ".local" / "share" / "opencode" / "auth.json"
-    try:
-        auth = json.loads(auth_path.read_text(encoding="utf-8"))
-        key = str(auth["opencode-go"]["key"]).strip()
-    except (FileNotFoundError, KeyError, TypeError, json.JSONDecodeError) as exc:
-        raise AgentError(
-            "未找到模型凭据。请设置 MODEL_API_KEY / OPENCODE_GO_API_KEY，"
-            "或先登录 OpenCode Go。"
-        ) from exc
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", env_name):
+        raise AgentError(f"API key 环境变量名不合法：{env_name!r}")
+    key = os.environ.get(env_name, "").strip()
     if not key:
-        raise AgentError("模型 API 凭据为空。")
+        raise AgentError(f"未找到 API key，请先设置环境变量 {env_name}。")
     return key
+
+
+def confirm_network_access(default: bool = True) -> bool:
+    """Ask once in an interactive terminal; unattended runs use the default."""
+
+    if not sys.stdin.isatty():
+        return default
+    answer = input("本次任务是否允许联网检索和抓取？[Y/n] ").strip().lower()
+    if not answer or answer in {"y", "yes", "是", "联网"}:
+        return True
+    if answer in {"n", "no", "否", "离线"}:
+        return False
+    raise AgentError("联网选项请输入 y/yes 或 n/no。")
 
 
 def _parse_sse_jsonrpc(body: str) -> dict[str, Any]:
@@ -482,7 +478,7 @@ class ExaMcpClient:
                 {
                     "protocolVersion": DEFAULT_PROTOCOL_VERSION,
                     "capabilities": {},
-                    "clientInfo": {"name": "stateless-opencode-web-agent", "version": "1.0"},
+                    "clientInfo": {"name": "stateless-api-agent", "version": "1.0"},
                 },
                 new_session=True,
             )
@@ -604,15 +600,23 @@ def run_task(
     max_tool_rounds: int,
     timeout_seconds: int,
     max_output_tokens: int = 8_000,
-    reasoning_effort: str | None = "max",
+    reasoning_effort: str | None = None,
+    network_enabled: bool = True,
 ) -> dict[str, Any]:
     """Run a bounded ReAct loop and return exactly one final JSON object."""
 
-    tools = [DIRECT_FETCH_TOOL_DEFINITION, *EXA_TOOL_DEFINITIONS]
+    tools: list[dict[str, Any]] = []
+    if network_enabled:
+        tools = [DIRECT_FETCH_TOOL_DEFINITION, *EXA_TOOL_DEFINITIONS]
+    effective_system_prompt = system_prompt
+    if network_enabled:
+        effective_system_prompt += "\n\n本次运行已获得联网权限；需要核验外部信息时可以使用已注册的联网工具。"
+    else:
+        effective_system_prompt += "\n\n本次运行未获得联网权限；不得调用联网工具，只能依据当前上下文完成判断。"
     messages: list[dict[str, Any]] = [
         {
             "role": "system",
-            "content": system_prompt,
+            "content": effective_system_prompt,
         },
         {"role": "user", "content": user_prompt},
     ]
@@ -637,10 +641,11 @@ def run_task(
                 "model": model,
                 "messages": messages,
                 "temperature": 0,
-                "tools": tools,
-                "tool_choice": "auto",
                 "max_tokens": max_output_tokens,
             }
+            if tools:
+                payload["tools"] = tools
+                payload["tool_choice"] = "auto"
             if reasoning_effort is not None:
                 payload["reasoning_effort"] = reasoning_effort
             response = call_model(api_key, endpoint, payload, timeout_seconds)
@@ -743,7 +748,7 @@ def run_task(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="无状态 OpenAI-compatible + Exa 网页 Agent")
+    parser = argparse.ArgumentParser(description="无状态 OpenAI-compatible API + 网页工具 Agent")
     parser.add_argument(
         "--prompt-file",
         type=Path,
@@ -757,17 +762,25 @@ def main() -> int:
     )
     parser.add_argument("--user-prompt-file", type=Path, help="当前任务/记录的 user prompt")
     parser.add_argument("--output", type=Path, required=True, help="最终 JSON 输出路径；已存在时拒绝覆盖")
-    parser.add_argument("--model", default=DEFAULT_MODEL, help=f"模型，默认 {DEFAULT_MODEL}")
-    parser.add_argument("--endpoint", default=DEFAULT_ENDPOINT, help="OpenAI 兼容 chat/completions endpoint")
+    parser.add_argument("--api-key-env", default="AI_API_KEY", help="API key 环境变量名，默认 AI_API_KEY")
+    parser.add_argument("--model", default=os.environ.get("AI_MODEL", ""), help="模型名称，也可用 AI_MODEL")
+    parser.add_argument(
+        "--endpoint",
+        default=os.environ.get("AI_API_ENDPOINT", ""),
+        help="OpenAI-compatible chat/completions endpoint，也可用 AI_API_ENDPOINT",
+    )
     parser.add_argument("--max-tool-rounds", type=int, default=8, help="最大工具往返次数，默认 8")
     parser.add_argument("--timeout-seconds", type=int, default=90, help="每次 HTTP 请求超时秒数，默认 90")
     parser.add_argument("--max-output-tokens", type=int, default=8000, help="单次模型响应 token 上限，默认 8000")
     parser.add_argument(
         "--reasoning-effort",
         choices=("low", "high", "max", "none"),
-        default="max",
-        help="模型推理强度，默认 max；兼容接口不支持时用 none",
+        default="none",
+        help="可选的模型推理强度；默认不发送该字段",
     )
+    network_group = parser.add_mutually_exclusive_group()
+    network_group.add_argument("--network", action="store_true", help="启用联网检索和抓取")
+    network_group.add_argument("--offline", action="store_true", help="禁用所有联网工具")
     args = parser.parse_args()
 
     if args.output.exists():
@@ -776,6 +789,10 @@ def main() -> int:
         raise SystemExit("--max-tool-rounds 必须大于等于 0。")
     if args.max_output_tokens < 1:
         raise SystemExit("--max-output-tokens 必须大于等于 1。")
+    if not args.endpoint.strip():
+        raise SystemExit("请提供 --endpoint 或设置 AI_API_ENDPOINT。")
+    if not args.model.strip():
+        raise SystemExit("请提供 --model 或设置 AI_MODEL。")
     if args.prompt_file and (args.system_prompt_file or args.user_prompt_file):
         raise SystemExit("--prompt-file 不能与 --system-prompt-file / --user-prompt-file 同时使用。")
     if args.prompt_file:
@@ -790,16 +807,24 @@ def main() -> int:
         raise SystemExit("user prompt 为空。")
 
     try:
+        if args.network:
+            network_enabled = True
+        elif args.offline:
+            network_enabled = False
+        else:
+            network_enabled = confirm_network_access(default=True)
+        print(f"联网工具：{'开启' if network_enabled else '关闭'}", file=sys.stderr)
         final_json = run_task(
             system_prompt,
             user_prompt,
-            api_key=load_model_api_key(),
+            api_key=load_api_key(args.api_key_env),
             endpoint=args.endpoint,
             model=args.model,
             max_tool_rounds=args.max_tool_rounds,
             timeout_seconds=args.timeout_seconds,
             max_output_tokens=args.max_output_tokens,
             reasoning_effort=None if args.reasoning_effort == "none" else args.reasoning_effort,
+            network_enabled=network_enabled,
         )
     except AgentError as exc:
         raise SystemExit(str(exc)) from exc

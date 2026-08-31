@@ -1,8 +1,8 @@
 # Stateless OpenCode Web Agent
 
-一个面向批量、独立、结构化任务的轻量 Python Agent：直接调用 OpenAI-compatible 模型 API，按需使用本地网页直抓和 Exa Hosted MCP，最终只保留 JSON 结果。默认配置使用 OpenCode Go，但 endpoint、model 和 API key 都可以替换。
+一个面向批量、独立、结构化任务的轻量 Python Agent：直接调用任意 OpenAI-compatible 模型 API，按需使用本地网页直抓和 Exa Hosted MCP，最终只保留 JSON 结果。
 
-它不启动 OpenCode CLI，不创建 OpenCode session，不把 ReAct 中间过程写入 `opencode.db`。适合文献初筛、官网字段核验、结构化资料补全等“同一种判断重复执行很多次”的任务。
+它适合文献初筛、官网字段核验、结构化资料补全等“同一种判断重复执行很多次”的任务。
 
 第一次使用请直接按 [从 clone 到第一次批跑](docs/QUICKSTART.md) 操作。换任务通常只改 Prompt、输出 Schema、字段映射和数据源，不改 Python。
 
@@ -62,9 +62,9 @@ messages = [
 
 ### 固定前缀仍可命中服务端缓存
 
-“任务独立”和“缓存复用”并不冲突。只要 System Prompt、上下文文件顺序和工具定义保持一致，OpenCode Go 可以对相同前缀使用服务端 Prompt cache；每条变化的 User Prompt 仍独立计算。
+“任务独立”和“缓存复用”并不冲突。只要 System Prompt、上下文文件顺序和工具定义保持一致，兼容的模型服务可以对相同前缀使用服务端 Prompt cache；每条变化的 User Prompt 仍独立计算。
 
-2026-08-13 使用 `deepseek-v4-flash` 的一次实测示例：固定前缀约 45k tokens，第一次请求缓存命中 0，第二次请求命中 45,056 tokens，仅 91 prompt tokens 未命中，约 99.8%。这是一次环境实测，不是对服务端永久缓存策略的承诺。
+2026-08-13 的一次环境实测中，固定前缀约 45k tokens，第二次请求命中 45,056 tokens，约 99.8%。这是一次环境实测，不是对服务端永久缓存策略的承诺。
 
 不要为了复用 20k 上下文而把 1,000 条记录塞进同一会话。那会让不同记录互相污染，并让会话越来越长。正确方式是：固定前缀不变，每条 User Prompt 独立。
 
@@ -127,27 +127,17 @@ SQLite 和单条模式只使用 Python 标准库。Excel 模式额外安装：
 python3 -m pip install -r requirements-excel.txt
 ```
 
-## 凭据
+## 接入配置
 
-通用方式使用：
-
-```bash
-export MODEL_API_KEY='your-model-api-key'
-```
-
-默认 OpenCode Go 配置也兼容：
+调用 Agent 应先向用户确认 API Token、Endpoint 和 Model，再将 Token 放入运行时环境变量。执行器支持任意 OpenAI-compatible Chat Completions 服务：
 
 ```bash
-export OPENCODE_GO_API_KEY='your-opencode-go-key'
+export MY_AI_TOKEN='your-api-token'
+export AI_API_ENDPOINT='https://provider.example/v1/chat/completions'
+export AI_MODEL='provider-model'
 ```
 
-两者都没有设置时，脚本会只读现有 OpenCode 登录文件：
-
-```text
-~/.local/share/opencode/auth.json
-```
-
-这只是读取凭据，不启动 OpenCode CLI，也不写 OpenCode 数据库。不要把 key 写进 Prompt、配置、README、Git 或结果 JSON。
+Token 不写入 Prompt、配置、README、Git 或结果 JSON。执行器不会读取本机 CLI 登录文件。
 
 Exa Hosted MCP 默认可不提供 key。若有自己的 Exa key，可设置：
 
@@ -163,8 +153,13 @@ export EXA_API_KEY='your-exa-key'
 python3 run_agent.py \
   --system-prompt-file examples/system_prompt.md \
   --user-prompt-file example_task.md \
-  --output outputs/result.json
+  --output outputs/result.json \
+  --api-key-env MY_AI_TOKEN \
+  --endpoint "$AI_API_ENDPOINT" \
+  --model "$AI_MODEL"
 ```
+
+未指定 `--network` 或 `--offline` 时，启动会询问是否允许联网，直接回车默认开启。自动化调用可显式传 `--network` 或 `--offline`。
 
 文件已存在时脚本拒绝覆盖。
 
@@ -433,14 +428,13 @@ python3 run_queue.py --config examples/excel_queue.example.json --workers 1
 - `direct_fetch_url` 拒绝 localhost、局域网、非公网 IP、内嵌密码的 URL，并重新校验重定向目标，以降低 SSRF 风险。
 - 直抓最多读取 2 MB，最多向模型返回 50,000 字符；二进制和 PDF 不直接发送给模型。
 - 单条模型最终输出当前限制为 8,000 tokens，必须是一个 JSON object。
-- “无状态”指本地不持久化中间 ReAct；OpenCode 和 Exa 服务端仍可能按各自政策记录请求。
-- 本项目依赖当前 OpenCode Go 的 OpenAI-compatible endpoint 和本地登录文件结构；它们若由服务方调整，可能需要同步更新 `DEFAULT_ENDPOINT` 或凭据读取逻辑。
-- Exa、OpenCode 或目标网站都可能有远端限流；本工具不声称这些服务无限并发。
+- “无状态”指本地不持久化中间 ReAct；模型服务和 Exa 服务端仍可能按各自政策记录请求。
+- 模型服务、Exa 或目标网站都可能有远端限流；本工具不声称这些服务无限并发。
 - 最终 JSON 的事实正确性仍取决于 Prompt、模型和证据，需要对新任务先跑小样本并抽查。
 
 ## 测试
 
-测试不调用 OpenCode 或 Exa：
+测试不调用模型或 Exa：
 
 ```bash
 python3 -m py_compile run_agent.py run_queue.py tests/test_queue.py

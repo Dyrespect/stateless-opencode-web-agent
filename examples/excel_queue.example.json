@@ -44,8 +44,10 @@
     }
   },
   "agent": {
-    "model": "deepseek-v4-flash",
-    "reasoning_effort": "max",
+    "api_key_env": "AI_API_KEY",
+    "endpoint": "https://provider.example/v1/chat/completions",
+    "model": "provider-model",
+    "reasoning_effort": null,
     "max_output_tokens": 8000,
     "max_tool_rounds": 8,
     "timeout_seconds": 90
