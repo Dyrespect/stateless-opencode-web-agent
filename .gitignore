@@ -1,0 +1,12 @@
+# Task outputs may contain project-specific research material.
+outputs/
+
+# Never keep credentials in this folder.
+.env
+*.key
+auth.json
+
+# Python local files.
+__pycache__/
+*.py[cod]
+.DS_Store
