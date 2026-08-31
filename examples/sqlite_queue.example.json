@@ -1,0 +1,61 @@
+{
+  "source": {
+    "type": "sqlite",
+    "path": "/absolute/path/to/task.sqlite",
+    "table": "records",
+    "key_columns": ["record_id"],
+    "input_columns": ["record_id", "known_url", "title", "claim", "source_text"],
+    "where_sql": "task_bucket = ?",
+    "where_params": ["official_web_review"],
+    "busy_timeout_ms": 30000,
+    "order_by": [
+      {"column": "record_id", "direction": "ASC"}
+    ],
+    "create_missing_columns": false
+  },
+  "prompts": {
+    "system_files": [
+      "system_prompt.md",
+      "context/01_evidence_policy.md",
+      "context/02_quality_rules.md"
+    ],
+    "user_template_file": "user_template.md"
+  },
+  "queue": {
+    "status_column": "agent_status",
+    "pending_values": [null, "pending"],
+    "running_value": "running",
+    "done_value": "done",
+    "error_value": "error",
+    "error_column": "agent_error",
+    "run_id_column": "agent_run_id",
+    "completed_at_column": "agent_completed_at"
+  },
+  "result": {
+    "schema_file": "output_schema.json",
+    "json_column": "agent_result_json",
+    "field_mapping": {
+      "decision": "agent_decision",
+      "confidence": "agent_confidence",
+      "reason": "agent_reason",
+      "evidence": "agent_evidence_json",
+      "_agent_meta.retrieval_route": "agent_retrieval_route",
+      "_agent_meta.direct_fetch_calls": "agent_direct_fetch_calls",
+      "_agent_meta.exa_search_calls": "agent_exa_search_calls",
+      "_agent_meta.exa_fetch_calls": "agent_exa_fetch_calls",
+      "_agent_meta.prompt_cache_hit_tokens": "agent_cache_hit_tokens",
+      "_agent_meta.prompt_cache_miss_tokens": "agent_cache_miss_tokens"
+    }
+  },
+  "agent": {
+    "model": "deepseek-v4-flash",
+    "reasoning_effort": "max",
+    "max_output_tokens": 8000,
+    "max_tool_rounds": 8,
+    "timeout_seconds": 90
+  },
+  "execution": {
+    "max_records": 0,
+    "max_attempts_per_record": 2
+  }
+}

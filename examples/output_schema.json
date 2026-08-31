@@ -1,0 +1,36 @@
+{
+  "type": "object",
+  "required": ["decision", "reason", "evidence", "confidence", "needs_manual_check"],
+  "properties": {
+    "decision": {
+      "type": "string",
+      "enum": ["supported", "unsupported", "uncertain"]
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1
+    },
+    "evidence": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["url", "quote", "reason"],
+        "properties": {
+          "url": {"type": "string"},
+          "quote": {"type": "string"},
+          "reason": {"type": "string"}
+        },
+        "additionalProperties": false
+      }
+    },
+    "confidence": {
+      "type": "string",
+      "enum": ["high", "medium", "low"]
+    },
+    "needs_manual_check": {
+      "type": "array",
+      "items": {"type": "string"}
+    }
+  },
+  "additionalProperties": false
+}

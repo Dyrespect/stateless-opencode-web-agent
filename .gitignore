@@ -1,5 +1,11 @@
 # Task outputs may contain project-specific research material.
 outputs/
+*.sqlite
+*.sqlite3
+*.db
+*.xlsx
+*.xlsm
+.DS_Store
 
 # Never keep credentials in this folder.
 .env
@@ -9,4 +15,3 @@ auth.json
 # Python local files.
 __pycache__/
 *.py[cod]
-.DS_Store
